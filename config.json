@@ -1,8 +1,8 @@
 {
   "database": {
-    "host": "dynamic-secrets-postgres",
+    "host": "postgres",
     "port": 5432,
-    "database": "postgres",
+    "database": "vault",
     "secret_role": "example"
   }
 }

@@ -1,44 +1,50 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# Configure the disposable Vault and issue AppRole credentials for the app.
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
 
-set -e
+vault() {
+  docker compose -f docker/docker-compose.yml exec -T \
+    -e VAULT_TOKEN=vault-plaintext-root-token \
+    -e VAULT_ADDR=http://127.0.0.1:8200 vault vault "$@"
+}
 
-VAULT_VERSION=1.6.1
-
-if [[ ! -f "bin/vault" ]]; then
-    mkdir -p bin
-
-    pushd bin
-
-    curl -O -L https://releases.hashicorp.com/vault/$VAULT_VERSION/vault_"$VAULT_VERSION"_linux_amd64.zip
-    unzip vault_"$VAULT_VERSION"_linux_amd64.zip
-    rm vault_"$VAULT_VERSION"_linux_amd64.zip
-
-    popd
+methods=$(vault auth list -format=json)
+if ! printf '%s' "$methods" | grep -q '"approle/"'; then
+  vault auth enable approle
+fi
+engines=$(vault secrets list -format=json)
+if ! printf '%s' "$engines" | grep -q '"database/"'; then
+  vault secrets enable database
 fi
 
-export VAULT_ADDR=http://127.0.0.1:8200
-VAULT=bin/vault
+vault policy write example /config/example.hcl
+vault write auth/approle/role/client \
+  token_policies=example token_no_default_policy=true token_type=service \
+  token_ttl=30m token_max_ttl=30m secret_id_ttl=1h
 
-$VAULT login
-$VAULT policy write example vault/example.hcl
-$VAULT auth enable approle
-$VAULT write auth/approle/role/client policies="example"
-ROLE_ID=$($VAULT read auth/approle/role/client/role-id | grep role_id | awk '{print $2}')
-SECRET_ID=$($VAULT write -f auth/approle/role/client/secret-id | grep -m1 secret_id | awk '{print $2}')
-$VAULT secrets enable database
-$VAULT write database/config/postgresql    \
-    plugin_name=postgresql-database-plugin \
-    allowed_roles="example"                \
-    username="postgres"                    \
-    password="postgres"                    \
-    connection_url="postgresql://{{username}}:{{password}}@dynamic-secrets-postgres:5432?sslmode=disable"
-$VAULT write database/roles/example \
-    db_name=postgresql              \
-    default_ttl="1h"                \
-    max_ttl="24h"                   \
-    creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}'; GRANT SELECT ON ALL TABLES IN SCHEMA public TO \"{{name}}\";" 
+vault write database/config/postgresql \
+  plugin_name=postgresql-database-plugin \
+  allowed_roles=example \
+  username=vault_provisioner \
+  password=vault-provisioner-password \
+  connection_url='postgresql://{{username}}:{{password}}@postgres:5432/vault?sslmode=disable' \
+  password_authentication=scram-sha-256
 
-rm -f .env
+vault write database/roles/example \
+  db_name=postgresql default_ttl=5m max_ttl=15m \
+  creation_statements="CREATE ROLE \"{{name}}\" WITH LOGIN PASSWORD '{{password}}' VALID UNTIL '{{expiration}}' IN ROLE example_reader;" \
+  renew_statements="ALTER ROLE \"{{name}}\" VALID UNTIL '{{expiration}}';" \
+  revocation_statements='DROP ROLE IF EXISTS "{{name}}";'
 
-echo "APPROLE_ROLE_ID=$ROLE_ID" >> .env
-echo "APPROLE_SECRET_ID=$SECRET_ID" >> .env
+role_id=$(vault read -field=role_id auth/approle/role/client/role-id)
+secret_id=$(vault write -f -field=secret_id auth/approle/role/client/secret-id)
+
+# APP_ENV_FILE can be an absolute path for an isolated test run.
+env_file=${APP_ENV_FILE:-.env}
+temporary=$(mktemp "$env_file.XXXXXX")
+trap 'rm -f "$temporary"' EXIT
+printf 'APPROLE_ROLE_ID=%s\nAPPROLE_SECRET_ID=%s\n' "$role_id" "$secret_id" > "$temporary"
+mv "$temporary" "$env_file"
+echo "Wrote $env_file"

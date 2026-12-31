@@ -1,0 +1,51 @@
+# Disposable development environment for the example.
+name: dynamic-secrets-example
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: vault
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d vault"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  vault:
+    image: hashicorp/vault:2.2.2
+    environment:
+      VAULT_ADDR: http://127.0.0.1:8200
+      VAULT_DEV_ROOT_TOKEN_ID: vault-plaintext-root-token
+    volumes:
+      - ../vault/example.hcl:/config/example.hcl:ro
+    healthcheck:
+      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  app:
+    build:
+      context: ..
+    profiles: [app]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: ${APP_ENV_FILE:-../.env}
+        required: false
+    volumes:
+      - type: bind
+        source: ${CONFIG_FILE:-../config.json}
+        target: /app/config.json
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  postgres-data:

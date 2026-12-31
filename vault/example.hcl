@@ -1,11 +1,7 @@
-path "database/*" {
-  capabilities = ["read", "update", "list", "delete", "create"]
+path "database/creds/example" {
+  capabilities = ["read"]
 }
 
-path "auth/approle/login" {
-  capabilities = ["create", "read"]
-}
-
-path "auth/approle/role/*" {
-  capabilities =  ["create", "read", "update", "delete", "list"]
+path "auth/token/revoke-self" {
+  capabilities = ["update"]
 }

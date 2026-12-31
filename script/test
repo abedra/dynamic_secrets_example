@@ -1,0 +1,164 @@
+#!/bin/sh
+# Use a separate Compose project and AppRole credentials for every test run.
+set -eu
+cd "$(dirname "$0")/.."
+command -v jq >/dev/null || { echo 'jq is required for integration tests' >&2; exit 1; }
+temporary=$(mktemp -d)
+COMPOSE_PROJECT_NAME="dynamic-secrets-test-$(basename "$temporary" | tr '[:upper:]._ ' '[:lower:]---')"
+export COMPOSE_PROJECT_NAME
+export APP_ENV_FILE="$temporary/credentials.env"
+CONFIG_FILE="$(pwd)/config.json"
+export CONFIG_FILE
+
+compose() {
+  docker compose -f docker/docker-compose.yml "$@"
+}
+
+cleanup() {
+  cleanup_status=0
+  compose --profile app down -v --remove-orphans --rmi local || cleanup_status=$?
+  rm -rf "$temporary"
+  return "$cleanup_status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+expect_success() {
+  if ! output=$("$@" 2>&1); then
+    printf '%s\n' "$output" >&2
+    exit 1
+  fi
+  printf '%s\n' "$output" | grep -qx 'Connected'
+  printf '%s\n' "$output" | grep -qx 'Read sample row: Hello from PostgreSQL'
+  printf '%s\n' "$output" | grep -Eq '^Lease duration: [1-9][0-9]* seconds$'
+  printf '%s\n' "$output" | grep -qx 'Revoked Vault token and its leases'
+  echo 'Verified connection, read-only query, and token revocation'
+}
+
+expect_app_failure() {
+  expected=$1
+  shift
+  if output=$("$@" 2>&1); then
+    echo "Expected failure: $expected" >&2
+    exit 1
+  else
+    result=$?
+  fi
+  if [ "$result" -ne 1 ]; then
+    printf 'Unexpected exit status %s: %s\n' "$result" "$output" >&2
+    exit 1
+  fi
+  printf '%s\n' "$output" | grep -Fq "$expected" || {
+    printf '%s\n' "$output" >&2
+    exit 1
+  }
+  echo "Verified failure: $expected"
+}
+
+assert_no_generated_roles() {
+  # Vault can finish revocation asynchronously. Check memberships instead of
+  # depending on a particular generated username format.
+  attempts=0
+  while :; do
+    count=$(compose exec -T postgres psql -U postgres -d vault -Atq -v ON_ERROR_STOP=1 -c \
+      "SELECT count(*) FROM pg_auth_members m JOIN pg_roles r ON m.roleid = r.oid JOIN pg_roles u ON m.member = u.oid WHERE r.rolname = 'example_reader' AND u.rolname <> 'vault_provisioner'")
+    [ "$count" -eq 0 ] && break
+    attempts=$((attempts + 1))
+    if [ "$attempts" -ge 15 ]; then
+      echo 'Generated role still exists after revocation' >&2
+      exit 1
+    fi
+    sleep 1
+  done
+}
+
+make setup
+make vault-setup
+make docker
+expect_success make demo
+assert_no_generated_roles
+
+# A failed connection after credentials are issued must also clean up the token.
+jq '.database.database = "missing_database"' config.json > "$temporary/missing-database.json"
+CONFIG_FILE="$temporary/missing-database.json" expect_app_failure 'Could not connect to PostgreSQL or read sample data' compose run --rm --no-deps app
+assert_no_generated_roles
+
+expect_app_failure 'must both be set' compose run --rm --no-deps -e APPROLE_ROLE_ID= app
+expect_app_failure 'must both be set' compose run --rm --no-deps -e APPROLE_SECRET_ID= app
+expect_app_failure 'Unable to authenticate to Vault' compose run --rm --no-deps -e APPROLE_SECRET_ID=invalid app
+jq '.database.secret_role = "missing_role"' config.json > "$temporary/missing-role.json"
+CONFIG_FILE="$temporary/missing-role.json" expect_app_failure 'Unable to generate database credentials from Vault' compose run --rm --no-deps app
+
+# Verify role policy and actual database privileges with credentials issued by
+# the same AppRole. Keep tokens and generated passwords out of the output.
+# shellcheck source=/dev/null
+. "$APP_ENV_FILE"
+vault() {
+  compose exec -T -e VAULT_TOKEN=vault-plaintext-root-token vault vault "$@"
+}
+token=$(vault write -field=token auth/approle/login role_id="$APPROLE_ROLE_ID" secret_id="$APPROLE_SECRET_ID")
+vault_app() {
+  compose exec -T -e VAULT_TOKEN="$token" vault vault "$@"
+}
+
+test "$(vault token capabilities "$token" database/creds/example)" = read
+test "$(vault token capabilities "$token" database/creds/other)" = deny
+test "$(vault token capabilities "$token" database/config/postgresql)" = deny
+test "$(vault token capabilities "$token" auth/approle/role/client)" = deny
+test "$(vault token capabilities "$token" sys/leases/revoke)" = deny
+test "$(vault token capabilities "$token" auth/token/revoke-self)" = update
+echo 'Verified least-privilege Vault policy'
+
+first=$(vault_app read -format=json database/creds/example)
+second=$(vault_app read -format=json database/creds/example)
+first_user=$(printf '%s' "$first" | jq -er .data.username)
+first_password=$(printf '%s' "$first" | jq -er .data.password)
+first_lease=$(printf '%s' "$first" | jq -er .lease_id)
+second_user=$(printf '%s' "$second" | jq -er .data.username)
+second_password=$(printf '%s' "$second" | jq -er .data.password)
+second_lease=$(printf '%s' "$second" | jq -er .lease_id)
+test "$first_user" != "$second_user"
+test "$first_lease" != "$second_lease"
+printf '%s' "$first" | jq -e '.lease_duration > 0 and .renewable == true' >/dev/null
+echo 'Verified distinct credentials and renewable leases'
+
+# Use TCP so PostgreSQL verifies the issued password.
+query() {
+  query_user=$1
+  query_password=$2
+  shift 2
+  compose exec -T -e PGPASSWORD="$query_password" postgres \
+    psql -h 127.0.0.1 -U "$query_user" -d vault -Atq -v ON_ERROR_STOP=1 "$@"
+}
+test "$(query "$first_user" "$first_password" -c 'SELECT message FROM public.example_messages WHERE id=1')" = 'Hello from PostgreSQL'
+if output=$(query "$first_user" "$first_password" -c "BEGIN; INSERT INTO public.example_messages VALUES (99, 'test'); ROLLBACK;" 2>&1); then
+  echo 'Generated role unexpectedly has write access' >&2
+  exit 1
+fi
+printf '%s\n' "$output" | grep -Fq 'permission denied'
+echo 'Verified generated role can read but cannot write'
+
+# An operator can renew and revoke an individual lease. Revoking one lease
+# must leave the other connection usable until the token is revoked.
+renewed=$(vault lease renew -format=json -increment=120 "$first_lease")
+printf '%s' "$renewed" | jq -e --arg id "$first_lease" '.lease_id == $id and .lease_duration > 0' >/dev/null
+vault lease revoke -sync "$first_lease" >/dev/null
+if query "$first_user" "$first_password" -c 'SELECT 1' >/dev/null 2>&1; then
+  echo 'Revoked credential unexpectedly allowed a new connection' >&2
+  exit 1
+fi
+test "$(query "$second_user" "$second_password" -c 'SELECT message FROM public.example_messages WHERE id=1')" = 'Hello from PostgreSQL'
+echo 'Verified lease renewal and independent revocation'
+vault_app token revoke -self >/dev/null
+assert_no_generated_roles
+if query "$second_user" "$second_password" -c 'SELECT 1' >/dev/null 2>&1; then
+  echo 'Credential remained usable after token revocation' >&2
+  exit 1
+fi
+echo 'Verified revocation of the token removes its remaining leased role'
+
+# A fresh application run requires access to Vault.
+compose stop vault
+expect_app_failure 'Unable to authenticate to Vault' compose run --rm --no-deps app
+
+echo 'Integration checks passed'

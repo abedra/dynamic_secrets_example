@@ -1,41 +1,27 @@
-FROM ubuntu:focal as build
+FROM ubuntu:26.04 AS build
 
-RUN apt-get -y update
-RUN DEBIAN_FRONTEND="noninteractive" apt-get -y install gcc g++ curl cmake libcurl4-openssl-dev libpqxx-6.4 libpqxx-dev
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential ca-certificates cmake libcurl4-openssl-dev \
+    libpq-dev nlohmann-json3-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /build
-RUN curl -s -O -L https://github.com/abedra/libvault/archive/0.36.0.tar.gz
-RUN tar xzf 0.36.0.tar.gz
+WORKDIR /src
+COPY CMakeLists.txt main.cpp database_config.h ./
+COPY test/config_test.cpp test/config_test.cpp
+ARG BUILD_JOBS=2
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF -DCMAKE_COMPILE_WARNING_AS_ERROR=ON \
+    && cmake --build build --parallel "$BUILD_JOBS" \
+    && ctest --test-dir build --output-on-failure
 
-WORKDIR /build/libvault-0.36.0
-RUN cmake -Bbuild -H. -DENABLE_TEST=OFF -DENABLE_INTEGRATION_TEST=OFF -DCMAKE_INSTALL_DIR=/usr/lib/x86_64-linux-gnu
-RUN cmake --build build/
+FROM ubuntu:26.04
 
-WORKDIR /build/libvault-0.36.0/build
-RUN make -j install
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libcurl4t64 libpq5 \
+    && rm -rf /var/lib/apt/lists/*
 
-WORKDIR /build/main
-RUN mkdir lib
-COPY Makefile .
-COPY lib/json.hpp lib/json.hpp
-COPY main.cpp .
-RUN make main
-
-FROM ubuntu:focal
-
-RUN apt-get -y update
-RUN apt-get -y install libpqxx-6.4 libcurl4
-
-RUN groupadd user && useradd -g user user && mkdir -p /run
-RUN chown -R user: /run
-USER user
-
-COPY --from=build /build/libvault-0.36.0/build/libvault.so.0.36.0 /usr/lib/x86_64-linux-gnu
-COPY --from=build /build/libvault-0.36.0/build/libvault.so.0      /usr/lib/x86_64-linux-gnu
-COPY --from=build /build/libvault-0.36.0/build/libvault.so        /usr/lib/x86_64-linux-gnu
-COPY --from=build /build/main/main                                /run/
-COPY config.json /run/
-
-WORKDIR /run
-
-CMD [ "./main" ]
+WORKDIR /app
+COPY --from=build /src/build/main ./main
+COPY config.json ./config.json
+USER 65532:65532
+ENTRYPOINT ["/app/main"]

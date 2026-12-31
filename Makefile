@@ -1,35 +1,44 @@
-main.o: main.cpp
-	g++ -std=c++17 -Wall -Werror -c lib/json.hpp main.cpp
+.DEFAULT_GOAL := main
 
-main: main.o
-	g++ main.o -o main -lvault -lcurl -lpqxx
+CONFIG_FILE ?= config.json
+COMPOSE = CONFIG_FILE="$(abspath $(CONFIG_FILE))" docker compose -f docker/docker-compose.yml
 
-.PHONY: clean
+.PHONY: main clean docker up vault postgres setup vault-setup run docker-run demo down test
+
+main:
+	cmake -S . -B build
+	cmake --build build --parallel
+
 clean:
-	rm -f *.o main
+	cmake -E rm -rf build
 
-.PHONY: docker
 docker:
-	docker build -t dynamic-secrets .
+	$(COMPOSE) build app
 
-.PHONY: docker-network
-docker-network:
-	docker network create dynamic-secrets
+up:
+	$(COMPOSE) up -d --wait vault postgres
 
-.PHONY: docker-run
-docker-run: docker
-	docker run --net dynamic-secrets --env-file .env dynamic-secrets
-
-.PHONY: vault
 vault:
-	docker rm -f dynamic-secrets-vault
-	docker run --net dynamic-secrets -p 8200:8200 --name dynamic-secrets-vault vault
+	$(COMPOSE) up -d --wait vault
 
-.PHONY: vault-setup
-vault-setup:
-	vault/setup
-
-.PHONY: postgres
 postgres:
-	docker rm -f dynamic-secrets-postgres
-	docker run -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=vault -p 5432:5432 --name dynamic-secrets-postgres --net dynamic-secrets postgres
+	$(COMPOSE) up -d --wait postgres
+
+setup: vault-setup
+
+vault-setup: up
+	./vault/setup
+
+run:
+	$(COMPOSE) run --build --rm app
+
+docker-run: run
+
+demo: setup
+	$(MAKE) run
+
+down:
+	$(COMPOSE) down
+
+test:
+	./script/test
