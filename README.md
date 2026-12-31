@@ -103,6 +103,10 @@ access policies and credential lifecycle management.
 
 ## Development and tests
 
+CMake defines the C++ build and pins the upstream dependencies. The Makefile
+provides convenience targets for CMake and Docker Compose. Both examples use
+the same build and development workflow.
+
 Run `make test` with Docker Compose, Make, and jq installed. It builds and runs
 configuration unit tests, authenticates against an isolated Vault, tests the
 application's read-only query and error paths, generates distinct database
